@@ -70,6 +70,31 @@ class Better_Bookmarks_Rest {
 	}
 
 	/**
+	 * Turn an og:image value into an absolute http(s) URL, or an empty string.
+	 *
+	 * Relative values are resolved against the page URL; any other scheme
+	 * (javascript:, data:, …) is dropped.
+	 *
+	 * @param string $image    Entity-decoded og:image content.
+	 * @param string $page_url URL of the page the value came from.
+	 * @return string
+	 */
+	private function normalize_image_url( string $image, string $page_url ): string {
+		$image = trim( $image );
+		if ( '' === $image ) {
+			return '';
+		}
+
+		$image  = WP_Http::make_absolute_url( $image, $page_url );
+		$scheme = strtolower( (string) wp_parse_url( $image, PHP_URL_SCHEME ) );
+		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
+			return '';
+		}
+
+		return esc_url_raw( $image, array( 'http', 'https' ) );
+	}
+
+	/**
 	 * Extract an IMDb title ID from a URL, or return an empty string.
 	 *
 	 * @param string $url The URL to check.
@@ -255,7 +280,10 @@ class Better_Bookmarks_Rest {
 		// og:image.
 		if ( preg_match( '/<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
 			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:image["\']/i', $body, $m ) ) {
-			$data['image'] = $m[1];
+			$data['image'] = $this->normalize_image_url(
+				html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' ),
+				$this->guard->get_effective_url()
+			);
 		}
 
 		// og:image dimensions — try meta tags first, then probe the image.
