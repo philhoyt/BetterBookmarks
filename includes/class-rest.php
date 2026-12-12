@@ -20,6 +20,46 @@ class Better_Bookmarks_Rest {
 	const MAX_RESPONSE_SIZE = 2 * 1024 * 1024;
 
 	/**
+	 * Longest description returned, in characters, ellipsis included.
+	 */
+	const DESCRIPTION_MAX_LENGTH = 200;
+
+	/**
+	 * Characters kept before the ellipsis when a description is cut.
+	 *
+	 * Three under the maximum, so the cut text plus "…" stays within it.
+	 */
+	const DESCRIPTION_CUT_LENGTH = self::DESCRIPTION_MAX_LENGTH - 3;
+
+	/**
+	 * Timeout in seconds for the page fetch and each TMDb API call.
+	 */
+	const REQUEST_TIMEOUT = 10;
+
+	/**
+	 * Timeout in seconds for the og:image size probe.
+	 */
+	const IMAGE_PROBE_TIMEOUT = 5;
+
+	/**
+	 * Bytes read from an image to find its size; 32 KB covers every format header.
+	 */
+	const IMAGE_PROBE_BYTES = 32768;
+
+	/**
+	 * TMDb v3 API root and poster image root.
+	 */
+	const TMDB_API_BASE   = 'https://api.themoviedb.org/3/';
+	const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p/';
+
+	/**
+	 * TMDb poster size requested; w500 posters are always 500×750 (2:3).
+	 */
+	const TMDB_POSTER_SIZE   = 'w500';
+	const TMDB_POSTER_WIDTH  = 500;
+	const TMDB_POSTER_HEIGHT = 750;
+
+	/**
 	 * SSRF guard used for the page fetch and the image probe.
 	 *
 	 * @var Better_Bookmarks_Url_Guard
@@ -95,6 +135,21 @@ class Better_Bookmarks_Rest {
 	}
 
 	/**
+	 * Cut a description to DESCRIPTION_MAX_LENGTH characters, ending in "…" when cut.
+	 *
+	 * Counts characters with mb_*, so the cut never lands inside a multibyte one.
+	 *
+	 * @param string $text Description text.
+	 * @return string
+	 */
+	private function truncate_description( string $text ): string {
+		if ( mb_strlen( $text, 'UTF-8' ) <= self::DESCRIPTION_MAX_LENGTH ) {
+			return $text;
+		}
+		return rtrim( mb_substr( $text, 0, self::DESCRIPTION_CUT_LENGTH, 'UTF-8' ) ) . '…';
+	}
+
+	/**
 	 * Extract an IMDb title ID from a URL, or return an empty string.
 	 *
 	 * @param string $url The URL to check.
@@ -124,79 +179,193 @@ class Better_Bookmarks_Rest {
 		}
 
 		// Step 1: resolve IMDb ID → TMDb ID + media type.
-		$find_response = wp_remote_get(
-			add_query_arg(
-				array(
-					'api_key'         => $api_key,
-					'external_source' => 'imdb_id',
-				),
-				'https://api.themoviedb.org/3/find/' . rawurlencode( $imdb_id )
-			),
-			array(
-				'timeout'   => 10,
-				'sslverify' => true,
-			)
-		);
-
-		if ( is_wp_error( $find_response ) || 200 !== wp_remote_retrieve_response_code( $find_response ) ) {
-			return null;
-		}
-
-		$find_data  = json_decode( wp_remote_retrieve_body( $find_response ), true );
-		$tmdb_id    = null;
-		$media_type = null;
-
-		if ( ! empty( $find_data['movie_results'] ) ) {
-			$tmdb_id    = $find_data['movie_results'][0]['id'];
-			$media_type = 'movie';
-		} elseif ( ! empty( $find_data['tv_results'] ) ) {
-			$tmdb_id    = $find_data['tv_results'][0]['id'];
-			$media_type = 'tv';
-		}
-
-		if ( ! $tmdb_id ) {
+		$found = $this->tmdb_request( 'find/' . rawurlencode( $imdb_id ), $api_key, array( 'external_source' => 'imdb_id' ) );
+		$match = null === $found ? null : $this->tmdb_match( $found );
+		if ( ! $match ) {
 			return null;
 		}
 
 		// Step 2: fetch full details.
-		$detail_response = wp_remote_get(
-			add_query_arg(
-				array( 'api_key' => $api_key ),
-				'https://api.themoviedb.org/3/' . $media_type . '/' . rawurlencode( (string) $tmdb_id )
-			),
+		$detail = $this->tmdb_request( $match['media_type'] . '/' . rawurlencode( (string) $match['id'] ), $api_key );
+		return null === $detail ? null : $this->map_tmdb_detail( $detail, $match['media_type'], $url );
+	}
+
+	/**
+	 * GET a TMDb v3 API path and decode the JSON body.
+	 *
+	 * @param string $path    Path under the v3 API root, already URL-encoded.
+	 * @param string $api_key TMDb API key.
+	 * @param array  $args    Extra query arguments.
+	 * @return array|null Decoded body (empty when it is not a JSON object), or null on a transport error or non-200 status.
+	 */
+	private function tmdb_request( string $path, string $api_key, array $args = array() ): ?array {
+		$response = wp_remote_get(
+			add_query_arg( array_merge( array( 'api_key' => $api_key ), $args ), self::TMDB_API_BASE . $path ),
 			array(
-				'timeout'   => 10,
+				'timeout'   => self::REQUEST_TIMEOUT,
 				'sslverify' => true,
 			)
 		);
 
-		if ( is_wp_error( $detail_response ) || 200 !== wp_remote_retrieve_response_code( $detail_response ) ) {
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
 			return null;
 		}
 
-		$detail = json_decode( wp_remote_retrieve_body( $detail_response ), true );
+		$decoded = json_decode( wp_remote_retrieve_body( $response ), true );
+		return is_array( $decoded ) ? $decoded : array();
+	}
 
-		$title       = 'movie' === $media_type ? ( $detail['title'] ?? '' ) : ( $detail['name'] ?? '' );
-		$description = $detail['overview'] ?? '';
-		if ( strlen( $description ) > 200 ) {
-			$description = substr( $description, 0, 197 ) . '…';
+	/**
+	 * The first movie result of a TMDb find response, else the first TV result.
+	 *
+	 * @param array $find_data Decoded /find response.
+	 * @return array|null `id` and `media_type` ('movie' or 'tv'), or null when nothing matched.
+	 */
+	private function tmdb_match( array $find_data ): ?array {
+		foreach ( array(
+			'movie_results' => 'movie',
+			'tv_results'    => 'tv',
+		) as $results_key => $media_type ) {
+			if ( empty( $find_data[ $results_key ] ) ) {
+				continue;
+			}
+			$tmdb_id = $find_data[ $results_key ][0]['id'] ?? null;
+			return $tmdb_id ? array(
+				'id'         => $tmdb_id,
+				'media_type' => $media_type,
+			) : null;
 		}
+		return null;
+	}
 
+	/**
+	 * Turn a TMDb movie or TV detail response into preview response data.
+	 *
+	 * @param array  $detail     Decoded detail response.
+	 * @param string $media_type 'movie' or 'tv'; TV shows carry their title in `name`.
+	 * @param string $url        Original IMDb URL.
+	 * @return array
+	 */
+	private function map_tmdb_detail( array $detail, string $media_type, string $url ): array {
+		$title       = 'movie' === $media_type ? ( $detail['title'] ?? '' ) : ( $detail['name'] ?? '' );
 		$poster_path = $detail['poster_path'] ?? '';
-		$image       = $poster_path ? 'https://image.tmdb.org/t/p/w500' . $poster_path : '';
-		// TMDb w500 posters are always 500×750 (2:3 ratio).
-		$image_width  = $image ? 500 : 0;
-		$image_height = $image ? 750 : 0;
+		$image       = $poster_path ? self::TMDB_IMAGE_BASE . self::TMDB_POSTER_SIZE . $poster_path : '';
 
 		return array(
 			'url'         => $url,
 			'title'       => $title,
-			'description' => $description,
+			'description' => $this->truncate_description( $detail['overview'] ?? '' ),
 			'image'       => $image,
 			'domain'      => 'imdb.com',
-			'imageWidth'  => $image_width,
-			'imageHeight' => $image_height,
+			'imageWidth'  => $image ? self::TMDB_POSTER_WIDTH : 0,
+			'imageHeight' => $image ? self::TMDB_POSTER_HEIGHT : 0,
 		);
+	}
+
+	/**
+	 * Pull the preview fields out of a page's head.
+	 *
+	 * The og:* values win over the plain <title> and <meta name="description">;
+	 * an og:* tag with empty content falls through to the plain one.
+	 *
+	 * @param string $html Page HTML.
+	 * @return array{title: string, description: string, image: string, imageWidth: int, imageHeight: int}
+	 *               Entity-decoded text values; dimensions are 0 when absent or not a whole number.
+	 */
+	private function parse_metadata( string $html ): array {
+		$head = $this->read_head( $html );
+		$meta = $head['meta'];
+
+		return array(
+			'title'       => $this->first_filled( $meta['og:title'] ?? '', $head['title'] ),
+			'description' => $this->first_filled( $meta['og:description'] ?? '', $meta['description'] ?? '' ),
+			'image'       => $meta['og:image'] ?? '',
+			'imageWidth'  => $this->to_dimension( $meta['og:image:width'] ?? '' ),
+			'imageHeight' => $this->to_dimension( $meta['og:image:height'] ?? '' ),
+		);
+	}
+
+	/**
+	 * Walk the tags before <body> and collect the <title> text and every META key.
+	 *
+	 * A META's key is its property attribute, else its name attribute, lowercased,
+	 * so `property="og:title"` and `name="og:title"` both count. The first tag for
+	 * a key wins. WP_HTML_Tag_Processor returns attribute values and title text
+	 * already entity-decoded, whatever the quote style or attribute order.
+	 *
+	 * @param string $html Page HTML.
+	 * @return array{meta: array<string, string>, title: string}
+	 */
+	private function read_head( string $html ): array {
+		$processor = new WP_HTML_Tag_Processor( $html );
+		$meta      = array();
+		$title     = '';
+
+		while ( $processor->next_tag() ) {
+			$tag = $processor->get_tag();
+			if ( 'BODY' === $tag ) {
+				break;
+			}
+			if ( 'TITLE' === $tag && '' === $title ) {
+				$title = wp_strip_all_tags( $processor->get_modifiable_text() );
+				continue;
+			}
+			if ( 'META' !== $tag ) {
+				continue;
+			}
+			$key     = $this->meta_key( $processor );
+			$content = $processor->get_attribute( 'content' );
+			if ( '' !== $key && is_string( $content ) && ! isset( $meta[ $key ] ) ) {
+				$meta[ $key ] = $content;
+			}
+		}
+
+		return array(
+			'meta'  => $meta,
+			'title' => $title,
+		);
+	}
+
+	/**
+	 * The lowercased property or name of the META tag the processor is on.
+	 *
+	 * @param WP_HTML_Tag_Processor $processor Processor positioned on a META tag.
+	 * @return string Empty when the tag has neither attribute.
+	 */
+	private function meta_key( WP_HTML_Tag_Processor $processor ): string {
+		foreach ( array( 'property', 'name' ) as $attribute ) {
+			$key = $processor->get_attribute( $attribute );
+			if ( is_string( $key ) && '' !== trim( $key ) ) {
+				return strtolower( trim( $key ) );
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * The first argument that is not empty after trimming, or an empty string.
+	 *
+	 * @param string ...$values Candidates in order of preference.
+	 * @return string
+	 */
+	private function first_filled( string ...$values ): string {
+		foreach ( $values as $value ) {
+			if ( '' !== trim( $value ) ) {
+				return $value;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * An og:image:width/height value as a pixel count.
+	 *
+	 * @param string $value Meta content.
+	 * @return int 0 unless the value is a whole number.
+	 */
+	private function to_dimension( string $value ): int {
+		$value = trim( $value );
+		return preg_match( '/^\d+$/', $value ) ? (int) $value : 0;
 	}
 
 	/**
@@ -209,21 +378,57 @@ class Better_Bookmarks_Rest {
 		$url = $request->get_param( 'url' );
 
 		// For IMDb URLs, use the TMDb API when a key is configured.
-		$imdb_id = $this->get_imdb_id( $url );
-		if ( $imdb_id ) {
-			$tmdb_data = $this->fetch_from_tmdb( $imdb_id, $url );
-			if ( $tmdb_data ) {
-				return new WP_REST_Response( $tmdb_data, 200 );
-			}
+		$tmdb_data = $this->get_tmdb_preview( $url );
+		if ( $tmdb_data ) {
+			return new WP_REST_Response( $tmdb_data, 200 );
 		}
 
-		// The guard resolves every A/AAAA record of each hop, refuses private
-		// and reserved addresses, and follows redirects itself so every hop is
-		// checked the same way.
+		$body = $this->fetch_page( $url );
+		if ( is_wp_error( $body ) ) {
+			return $body;
+		}
+
+		$meta = $this->parse_metadata( $body );
+
+		// If we couldn't extract a title the page likely blocked the request
+		// (e.g. a bot-challenge page that returned HTTP 200).
+		if ( '' === $meta['title'] ) {
+			return new WP_Error(
+				'no_metadata',
+				__( 'Could not retrieve metadata. The site may be blocking automated requests.', 'better-bookmarks' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return new WP_REST_Response( $this->build_page_preview( $url, $meta ), 200 );
+	}
+
+	/**
+	 * The TMDb preview for an IMDb title URL.
+	 *
+	 * @param string $url Requested URL.
+	 * @return array|null Response data, or null for non-IMDb URLs and failed lookups.
+	 */
+	private function get_tmdb_preview( string $url ): ?array {
+		$imdb_id = $this->get_imdb_id( $url );
+		return $imdb_id ? $this->fetch_from_tmdb( $imdb_id, $url ) : null;
+	}
+
+	/**
+	 * Fetch a page's HTML through the SSRF guard.
+	 *
+	 * The guard resolves every A/AAAA record of each hop, refuses private
+	 * and reserved addresses, and follows redirects itself so every hop is
+	 * checked the same way.
+	 *
+	 * @param string $url Page URL.
+	 * @return string|WP_Error The body of a 2xx response, or a 400 error.
+	 */
+	private function fetch_page( string $url ) {
 		$response = $this->guard->safe_get(
 			$url,
 			array(
-				'timeout'             => 10,
+				'timeout'             => self::REQUEST_TIMEOUT,
 				'limit_response_size' => self::MAX_RESPONSE_SIZE,
 				'user-agent'          => 'Mozilla/5.0 (compatible; BetterBookmarks/' . BETTER_BOOKMARKS_VERSION . '; +https://wordpress.org)',
 				'sslverify'           => true,
@@ -248,103 +453,79 @@ class Better_Bookmarks_Rest {
 			);
 		}
 
-		$body = wp_remote_retrieve_body( $response );
-		$host = wp_parse_url( $url, PHP_URL_HOST );
-		$data = array(
+		return wp_remote_retrieve_body( $response );
+	}
+
+	/**
+	 * Assemble the REST response data for a scraped page.
+	 *
+	 * @param string $url  Requested URL.
+	 * @param array  $meta Output of parse_metadata().
+	 * @return array
+	 */
+	private function build_page_preview( string $url, array $meta ): array {
+		$host  = wp_parse_url( $url, PHP_URL_HOST );
+		$image = $this->normalize_image_url( $meta['image'], $this->guard->get_effective_url() );
+		$size  = $image ? $this->image_size( $image, $meta['imageWidth'], $meta['imageHeight'] ) : array( 0, 0 );
+
+		return array(
 			'url'         => $url,
-			'title'       => '',
-			'description' => '',
-			'image'       => '',
+			'title'       => $meta['title'],
+			'description' => $this->truncate_description( $meta['description'] ),
+			'image'       => $image,
 			'domain'      => $host ? preg_replace( '/^www\./', '', $host ) : '',
-			'imageWidth'  => 0,
-			'imageHeight' => 0,
+			'imageWidth'  => $size[0],
+			'imageHeight' => $size[1],
 		);
+	}
 
-		// og:title → <title> fallback.
-		if ( preg_match( '/<meta[^>]+property=["\']og:title["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:title["\']/i', $body, $m ) ) {
-			$data['title'] = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		} elseif ( preg_match( '/<title[^>]*>(.*?)<\/title>/is', $body, $m ) ) {
-			$data['title'] = html_entity_decode( wp_strip_all_tags( $m[1] ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+	/**
+	 * An image's size: the og:image:width/height values when both are set, else a probe.
+	 *
+	 * @param string $image  Absolute image URL.
+	 * @param int    $width  og:image:width, 0 when absent.
+	 * @param int    $height og:image:height, 0 when absent.
+	 * @return int[] Width and height; the meta values when the probe fails.
+	 */
+	private function image_size( string $image, int $width, int $height ): array {
+		if ( $width && $height ) {
+			return array( $width, $height );
+		}
+		$probed = $this->probe_image_size( $image );
+		return $probed ? $probed : array( $width, $height );
+	}
+
+	/**
+	 * Read an image's size from its first bytes.
+	 *
+	 * The guard applies the same checks as for the page URL to the image and
+	 * each of its redirect hops, which prevents chained SSRF via a malicious
+	 * og:image value.
+	 *
+	 * @param string $image Absolute image URL.
+	 * @return int[]|null Width and height, or null when the image cannot be read.
+	 */
+	private function probe_image_size( string $image ): ?array {
+		$response = $this->guard->safe_get(
+			$image,
+			array(
+				'timeout'             => self::IMAGE_PROBE_TIMEOUT,
+				'limit_response_size' => self::IMAGE_PROBE_BYTES,
+				'headers'             => array( 'Range' => 'bytes=0-' . ( self::IMAGE_PROBE_BYTES - 1 ) ),
+				'sslverify'           => true,
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return null;
 		}
 
-		// og:description → <meta name="description"> fallback.
-		if ( preg_match( '/<meta[^>]+property=["\']og:description["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:description["\']/i', $body, $m ) ) {
-			$data['description'] = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		} elseif ( preg_match( '/<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']description["\']/i', $body, $m ) ) {
-			$data['description'] = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		// Accept 200 (Range ignored) or 206 (partial content).
+		$code = wp_remote_retrieve_response_code( $response );
+		if ( 200 !== $code && 206 !== $code ) {
+			return null;
 		}
 
-		// og:image.
-		if ( preg_match( '/<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:image["\']/i', $body, $m ) ) {
-			$data['image'] = $this->normalize_image_url(
-				html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' ),
-				$this->guard->get_effective_url()
-			);
-		}
-
-		// og:image dimensions — try meta tags first, then probe the image.
-		if ( $data['image'] ) {
-			$img_w = 0;
-			$img_h = 0;
-
-			if ( preg_match( '/<meta[^>]+property=["\']og:image:width["\'][^>]+content=["\'](\d+)["\']/i', $body, $mw )
-				|| preg_match( '/<meta[^>]+content=["\'](\d+)["\'][^>]+property=["\']og:image:width["\']/i', $body, $mw ) ) {
-				$img_w = (int) $mw[1];
-			}
-			if ( preg_match( '/<meta[^>]+property=["\']og:image:height["\'][^>]+content=["\'](\d+)["\']/i', $body, $mh )
-				|| preg_match( '/<meta[^>]+content=["\'](\d+)["\'][^>]+property=["\']og:image:height["\']/i', $body, $mh ) ) {
-				$img_h = (int) $mh[1];
-			}
-
-			if ( ! $img_w || ! $img_h ) {
-				// The guard applies the same checks as for the page URL to the
-				// image and each of its redirect hops — prevents chained SSRF via
-				// a malicious og:image value.
-				$img_response = $this->guard->safe_get(
-					$data['image'],
-					array(
-						'timeout'             => 5,
-						'limit_response_size' => 32768, // 32 KB covers all format headers.
-						'headers'             => array( 'Range' => 'bytes=0-32767' ),
-						'sslverify'           => true,
-					)
-				);
-				if ( ! is_wp_error( $img_response ) ) {
-					$img_code = wp_remote_retrieve_response_code( $img_response );
-					// Accept 200 (Range ignored) or 206 (partial content).
-					if ( 200 === $img_code || 206 === $img_code ) {
-						$size = getimagesizefromstring( wp_remote_retrieve_body( $img_response ) );
-						if ( $size ) {
-							$img_w = $size[0];
-							$img_h = $size[1];
-						}
-					}
-				}
-			}
-
-			$data['imageWidth']  = $img_w;
-			$data['imageHeight'] = $img_h;
-		}
-
-		// Truncate description to a sensible length.
-		if ( strlen( $data['description'] ) > 200 ) {
-			$data['description'] = substr( $data['description'], 0, 197 ) . '…';
-		}
-
-		// If we couldn't extract a title the page likely blocked the request
-		// (e.g. a bot-challenge page that returned HTTP 200).
-		if ( '' === $data['title'] ) {
-			return new WP_Error(
-				'no_metadata',
-				__( 'Could not retrieve metadata. The site may be blocking automated requests.', 'better-bookmarks' ),
-				array( 'status' => 400 )
-			);
-		}
-
-		return new WP_REST_Response( $data, 200 );
+		$size = getimagesizefromstring( wp_remote_retrieve_body( $response ) );
+		return $size ? array( $size[0], $size[1] ) : null;
 	}
 }

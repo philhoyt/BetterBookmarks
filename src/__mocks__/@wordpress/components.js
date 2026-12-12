@@ -21,8 +21,26 @@ export const TextControl = ( { label, value, onChange, ...rest } ) =>
 		onChange: ( e ) => onChange?.( e.target.value ),
 		...clean( rest ),
 	} );
-export const Button = ( { children, onClick, disabled } ) =>
-	el( 'button', { onClick, disabled }, children );
+// Like the real Button: accessibleWhenDisabled keeps the button focusable
+// (aria-disabled instead of disabled) and ignores clicks while disabled.
+export const Button = ( {
+	children,
+	onClick,
+	disabled,
+	accessibleWhenDisabled,
+	isBusy,
+} ) =>
+	el(
+		'button',
+		{
+			onClick: disabled ? undefined : onClick,
+			disabled: disabled && ! accessibleWhenDisabled,
+			'aria-disabled':
+				disabled && accessibleWhenDisabled ? true : undefined,
+			'aria-busy': isBusy ? true : undefined,
+		},
+		children
+	);
 export const Spinner = () => el( 'span', { 'aria-label': 'Loading' } );
 export const SelectControl = ( {
 	label,

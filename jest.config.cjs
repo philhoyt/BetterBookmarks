@@ -26,6 +26,7 @@ module.exports = {
 	],
 	moduleNameMapper: {
 		...preset.moduleNameMapper,
+		'^@wordpress/a11y$': wpMocks( 'a11y' ),
 		'^@wordpress/api-fetch$': wpMocks( 'api-fetch' ),
 		'^@wordpress/block-editor$': wpMocks( 'block-editor' ),
 		'^@wordpress/components$': wpMocks( 'components' ),
