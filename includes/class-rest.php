@@ -20,6 +20,22 @@ class Better_Bookmarks_Rest {
 	const MAX_RESPONSE_SIZE = 2 * 1024 * 1024;
 
 	/**
+	 * SSRF guard used for the page fetch and the image probe.
+	 *
+	 * @var Better_Bookmarks_Url_Guard
+	 */
+	private $guard;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param Better_Bookmarks_Url_Guard|null $guard SSRF guard; a default one is created when omitted.
+	 */
+	public function __construct( ?Better_Bookmarks_Url_Guard $guard = null ) {
+		$this->guard = $guard ? $guard : new Better_Bookmarks_Url_Guard();
+	}
+
+	/**
 	 * Register hooks.
 	 */
 	public function init(): void {
@@ -44,47 +60,13 @@ class Better_Bookmarks_Rest {
 						'required'          => true,
 						'validate_callback' => function ( $url ) {
 							return filter_var( $url, FILTER_VALIDATE_URL ) !== false
-								&& $this->is_safe_url( $url );
+								&& $this->guard->is_safe_url( $url );
 						},
 						'sanitize_callback' => 'esc_url_raw',
 					),
 				),
 			)
 		);
-	}
-
-	/**
-	 * Validate that a URL is safe to fetch (public http/https only).
-	 *
-	 * Blocks non-http/https schemes, private IP ranges, loopback,
-	 * link-local (including cloud metadata endpoints at 169.254.x.x),
-	 * and other reserved ranges.
-	 *
-	 * @param string $url The URL to validate.
-	 * @return bool
-	 */
-	private function is_safe_url( string $url ): bool {
-		$scheme = wp_parse_url( $url, PHP_URL_SCHEME );
-		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
-			return false;
-		}
-
-		if ( ! wp_http_validate_url( $url ) ) {
-			return false;
-		}
-
-		$host = wp_parse_url( $url, PHP_URL_HOST );
-		if ( ! $host ) {
-			return false;
-		}
-
-		$ip = gethostbyname( $host );
-
-		if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) === false ) {
-			return false;
-		}
-
-		return true;
 	}
 
 	/**
@@ -210,9 +192,10 @@ class Better_Bookmarks_Rest {
 			}
 		}
 
-		// wp_safe_remote_get() re-validates every redirect hop, so a public URL
-		// that redirects to a private or metadata address is refused.
-		$response = wp_safe_remote_get(
+		// The guard resolves every A/AAAA record of each hop, refuses private
+		// and reserved addresses, and follows redirects itself so every hop is
+		// checked the same way.
+		$response = $this->guard->safe_get(
 			$url,
 			array(
 				'timeout'             => 10,
@@ -290,27 +273,26 @@ class Better_Bookmarks_Rest {
 			}
 
 			if ( ! $img_w || ! $img_h ) {
-				// Only probe the image if it passes the same safety checks as the
-				// page URL — prevents chained SSRF via a malicious og:image value.
-				if ( $this->is_safe_url( $data['image'] ) ) {
-					$img_response = wp_safe_remote_get(
-						$data['image'],
-						array(
-							'timeout'             => 5,
-							'limit_response_size' => 32768, // 32 KB covers all format headers.
-							'headers'             => array( 'Range' => 'bytes=0-32767' ),
-							'sslverify'           => true,
-						)
-					);
-					if ( ! is_wp_error( $img_response ) ) {
-						$img_code = wp_remote_retrieve_response_code( $img_response );
-						// Accept 200 (Range ignored) or 206 (partial content).
-						if ( 200 === $img_code || 206 === $img_code ) {
-							$size = getimagesizefromstring( wp_remote_retrieve_body( $img_response ) );
-							if ( $size ) {
-								$img_w = $size[0];
-								$img_h = $size[1];
-							}
+				// The guard applies the same checks as for the page URL to the
+				// image and each of its redirect hops — prevents chained SSRF via
+				// a malicious og:image value.
+				$img_response = $this->guard->safe_get(
+					$data['image'],
+					array(
+						'timeout'             => 5,
+						'limit_response_size' => 32768, // 32 KB covers all format headers.
+						'headers'             => array( 'Range' => 'bytes=0-32767' ),
+						'sslverify'           => true,
+					)
+				);
+				if ( ! is_wp_error( $img_response ) ) {
+					$img_code = wp_remote_retrieve_response_code( $img_response );
+					// Accept 200 (Range ignored) or 206 (partial content).
+					if ( 200 === $img_code || 206 === $img_code ) {
+						$size = getimagesizefromstring( wp_remote_retrieve_body( $img_response ) );
+						if ( $size ) {
+							$img_w = $size[0];
+							$img_h = $size[1];
 						}
 					}
 				}

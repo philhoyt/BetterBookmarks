@@ -25,6 +25,7 @@ define( 'BETTER_BOOKMARKS_URL', plugin_dir_url( __FILE__ ) );
 
 require_once BETTER_BOOKMARKS_PATH . 'includes/class-better-bookmarks-settings.php';
 require_once BETTER_BOOKMARKS_PATH . 'includes/class-better-bookmarks.php';
+require_once BETTER_BOOKMARKS_PATH . 'includes/class-url-guard.php';
 require_once BETTER_BOOKMARKS_PATH . 'includes/class-rest.php';
 require_once BETTER_BOOKMARKS_PATH . 'lib/plugin-update-checker/plugin-update-checker.php';
 

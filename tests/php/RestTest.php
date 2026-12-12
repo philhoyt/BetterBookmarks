@@ -3,7 +3,8 @@
  * Unit tests for Better_Bookmarks_Rest.
  *
  * Covers pure-logic methods that don't require a live WordPress install.
- * WP functions used by is_safe_url() are mocked via Brain\Monkey.
+ * WP functions are mocked via Brain\Monkey; the URL guard's own checks are
+ * covered in UrlGuardTest.
  *
  * @package BetterBookmarks
  */
@@ -30,10 +31,18 @@ class RestTest extends TestCase {
 
 		// Load the class under test after Brain\Monkey is active.
 		if ( ! class_exists( 'Better_Bookmarks_Rest' ) ) {
+			require_once dirname( __DIR__, 2 ) . '/includes/class-url-guard.php';
 			require_once dirname( __DIR__, 2 ) . '/includes/class-rest.php';
 		}
 
-		$this->rest = new Better_Bookmarks_Rest();
+		// Stub resolver: tests never query DNS.
+		$this->rest = new Better_Bookmarks_Rest(
+			new Better_Bookmarks_Url_Guard(
+				static function ( $host ) {
+					return 'example.com' === $host ? array( '93.184.216.34' ) : array();
+				}
+			)
+		);
 	}
 
 	protected function tearDown(): void {
@@ -74,54 +83,6 @@ class RestTest extends TestCase {
 	}
 
 	// -------------------------------------------------------------------------
-	// is_safe_url() — mocked WP functions via Brain\Monkey.
-	// -------------------------------------------------------------------------
-
-	private function stub_safe_url( string $url, string $ip ): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'wp_http_validate_url' )->justReturn( $url );
-	}
-
-	/** @test */
-	public function it_rejects_non_http_schemes(): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'wp_http_validate_url' )->justReturn( false );
-
-		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'is_safe_url' );
-		$method->setAccessible( true );
-
-		$this->assertFalse( $method->invoke( $this->rest, 'ftp://example.com/file.jpg' ) );
-		$this->assertFalse( $method->invoke( $this->rest, 'javascript:alert(1)' ) );
-		$this->assertFalse( $method->invoke( $this->rest, 'file:///etc/passwd' ) );
-	}
-
-	/** @test */
-	public function it_rejects_urls_that_fail_wp_http_validate_url(): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'wp_http_validate_url' )->justReturn( false );
-
-		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'is_safe_url' );
-		$method->setAccessible( true );
-
-		$this->assertFalse( $method->invoke( $this->rest, 'http://192.168.1.1/image.jpg' ) );
-	}
-
-	/** @test */
-	public function it_rejects_private_ip_ranges(): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		// wp_http_validate_url passes — we want to test the IP filter step.
-		Functions\when( 'wp_http_validate_url' )->returnArg( 1 );
-
-		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'is_safe_url' );
-		$method->setAccessible( true );
-
-		// gethostbyname returns the host unchanged for IP literals.
-		// 10.x.x.x is a private range — filter_var should reject it.
-		$this->assertFalse( $method->invoke( $this->rest, 'http://10.0.0.1/img.jpg' ) );
-		$this->assertFalse( $method->invoke( $this->rest, 'http://169.254.169.254/latest/meta-data/' ) );
-	}
-
-	// -------------------------------------------------------------------------
 	// get_preview() — every user-supplied URL goes through wp_safe_remote_get().
 	// -------------------------------------------------------------------------
 
@@ -145,6 +106,7 @@ class RestTest extends TestCase {
 				return $response['code'];
 			}
 		);
+		Functions\when( 'wp_remote_retrieve_header' )->justReturn( '' );
 		Functions\when( 'wp_remote_retrieve_body' )->alias(
 			static function ( $response ) {
 				return $response['body'];
