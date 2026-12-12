@@ -15,6 +15,7 @@ import {
 	__experimentalUnitControl as UnitControl,
 } from '@wordpress/components';
 import { __ } from '@wordpress/i18n';
+import { speak } from '@wordpress/a11y';
 import apiFetch from '@wordpress/api-fetch';
 
 /**
@@ -77,6 +78,7 @@ export default function Edit( { attributes, setAttributes, clientId } ) {
 		}
 		setLoading( true );
 		setError( null );
+		speak( __( 'Fetching preview…', 'better-bookmarks' ) );
 		try {
 			const data = await apiFetch( {
 				path: `/better-bookmarks/v1/preview?url=${ encodeURIComponent(
@@ -93,11 +95,13 @@ export default function Edit( { attributes, setAttributes, clientId } ) {
 				imageHeight: data.imageHeight ?? 0,
 			} );
 			setInputUrl( data.url );
+			speak( __( 'Preview loaded.', 'better-bookmarks' ) );
 		} catch ( err ) {
-			setError(
+			const message =
 				err.message ??
-					__( 'Could not fetch preview.', 'better-bookmarks' )
-			);
+				__( 'Could not fetch preview.', 'better-bookmarks' );
+			setError( message );
+			speak( message, 'assertive' );
 		} finally {
 			setLoading( false );
 		}
@@ -130,12 +134,10 @@ export default function Edit( { attributes, setAttributes, clientId } ) {
 						variant="secondary"
 						onClick={ () => fetchPreview( inputUrl ) }
 						disabled={ loading || ! inputUrl }
+						accessibleWhenDisabled
+						isBusy={ loading }
 					>
-						{ loading ? (
-							<Spinner />
-						) : (
-							__( 'Fetch Preview', 'better-bookmarks' )
-						) }
+						{ __( 'Fetch Preview', 'better-bookmarks' ) }
 					</Button>
 					{ error && <p className="bb-editor-error">{ error }</p> }
 				</PanelBody>

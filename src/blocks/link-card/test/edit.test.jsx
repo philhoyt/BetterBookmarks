@@ -1,11 +1,21 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import {
+	render,
+	screen,
+	fireEvent,
+	waitFor,
+	act,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import apiFetch from '@wordpress/api-fetch';
+import { speak } from '@wordpress/a11y';
 import Edit from '../edit';
 
 // @wordpress/* packages are mapped to manual stubs in jest.config.js.
 // api-fetch is a jest.fn() stub — reset between tests.
-beforeEach( () => apiFetch.mockReset() );
+beforeEach( () => {
+	apiFetch.mockReset();
+	speak.mockReset();
+} );
 
 const defaultAttributes = {
 	url: '',
@@ -71,6 +81,56 @@ describe( 'Edit — placeholder state', () => {
 		// Error appears in both the sidebar panel and the canvas placeholder.
 		const errors = await screen.findAllByText( 'Network error' );
 		expect( errors.length ).toBeGreaterThan( 0 );
+	} );
+} );
+
+describe( 'Edit — screen-reader feedback', () => {
+	it( 'keeps the Fetch Preview name and marks the button busy while loading', async () => {
+		let resolveFetch;
+		apiFetch.mockReturnValueOnce(
+			new Promise( ( resolve ) => {
+				resolveFetch = resolve;
+			} )
+		);
+
+		renderEdit();
+		const input = screen.getByRole( 'textbox', { name: /link url/i } );
+		await userEvent.type( input, 'https://example.com' );
+		fireEvent.click(
+			screen.getByRole( 'button', { name: 'Fetch Preview' } )
+		);
+
+		const button = await screen.findByRole( 'button', {
+			name: 'Fetch Preview',
+		} );
+		expect( button ).toHaveAttribute( 'aria-busy', 'true' );
+		expect( button ).toHaveAttribute( 'aria-disabled', 'true' );
+		expect( speak ).toHaveBeenCalledWith( 'Fetching preview…' );
+
+		await act( async () =>
+			resolveFetch( {
+				url: 'https://example.com',
+				title: 'Example',
+				domain: 'example.com',
+			} )
+		);
+		expect( speak ).toHaveBeenLastCalledWith( 'Preview loaded.' );
+		expect(
+			screen.getByRole( 'button', { name: 'Fetch Preview' } )
+		).not.toHaveAttribute( 'aria-busy' );
+	} );
+
+	it( 'announces a fetch error assertively', async () => {
+		apiFetch.mockRejectedValueOnce( { message: 'Network error' } );
+
+		renderEdit();
+		const input = screen.getByRole( 'textbox', { name: /link url/i } );
+		await userEvent.type( input, 'https://bad.example' );
+		fireEvent.keyDown( input, { key: 'Enter' } );
+
+		await waitFor( () =>
+			expect( speak ).toHaveBeenCalledWith( 'Network error', 'assertive' )
+		);
 	} );
 } );
 
