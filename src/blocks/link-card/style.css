@@ -4,7 +4,7 @@
 	--bb-border-color: #e2e8f0;
 	--bb-border-color-hover: #cbd5e1;
 	--bb-bg: var(--wp--preset--color--base, #fff);
-	--bb-domain-color: #94a3b8;
+	--bb-domain-color: #475569; /* 7.58:1 on white, 6.92:1 on #f1f5f9 off-white bases. */
 	--bb-focus-color: #6366f1;
 	--bb-focus-ring: rgba(99, 102, 241, 0.1);
 	--bb-error-color: #dc2626;
