@@ -200,6 +200,112 @@ class Better_Bookmarks_Rest {
 	}
 
 	/**
+	 * Pull the preview fields out of a page's head.
+	 *
+	 * The og:* values win over the plain <title> and <meta name="description">;
+	 * an og:* tag with empty content falls through to the plain one.
+	 *
+	 * @param string $html Page HTML.
+	 * @return array{title: string, description: string, image: string, imageWidth: int, imageHeight: int}
+	 *               Entity-decoded text values; dimensions are 0 when absent or not a whole number.
+	 */
+	private function parse_metadata( string $html ): array {
+		$head = $this->read_head( $html );
+		$meta = $head['meta'];
+
+		return array(
+			'title'       => $this->first_filled( $meta['og:title'] ?? '', $head['title'] ),
+			'description' => $this->first_filled( $meta['og:description'] ?? '', $meta['description'] ?? '' ),
+			'image'       => $meta['og:image'] ?? '',
+			'imageWidth'  => $this->to_dimension( $meta['og:image:width'] ?? '' ),
+			'imageHeight' => $this->to_dimension( $meta['og:image:height'] ?? '' ),
+		);
+	}
+
+	/**
+	 * Walk the tags before <body> and collect the <title> text and every META key.
+	 *
+	 * A META's key is its property attribute, else its name attribute, lowercased,
+	 * so `property="og:title"` and `name="og:title"` both count. The first tag for
+	 * a key wins. WP_HTML_Tag_Processor returns attribute values and title text
+	 * already entity-decoded, whatever the quote style or attribute order.
+	 *
+	 * @param string $html Page HTML.
+	 * @return array{meta: array<string, string>, title: string}
+	 */
+	private function read_head( string $html ): array {
+		$processor = new WP_HTML_Tag_Processor( $html );
+		$meta      = array();
+		$title     = '';
+
+		while ( $processor->next_tag() ) {
+			$tag = $processor->get_tag();
+			if ( 'BODY' === $tag ) {
+				break;
+			}
+			if ( 'TITLE' === $tag && '' === $title ) {
+				$title = wp_strip_all_tags( $processor->get_modifiable_text() );
+				continue;
+			}
+			if ( 'META' !== $tag ) {
+				continue;
+			}
+			$key     = $this->meta_key( $processor );
+			$content = $processor->get_attribute( 'content' );
+			if ( '' !== $key && is_string( $content ) && ! isset( $meta[ $key ] ) ) {
+				$meta[ $key ] = $content;
+			}
+		}
+
+		return array(
+			'meta'  => $meta,
+			'title' => $title,
+		);
+	}
+
+	/**
+	 * The lowercased property or name of the META tag the processor is on.
+	 *
+	 * @param WP_HTML_Tag_Processor $processor Processor positioned on a META tag.
+	 * @return string Empty when the tag has neither attribute.
+	 */
+	private function meta_key( WP_HTML_Tag_Processor $processor ): string {
+		foreach ( array( 'property', 'name' ) as $attribute ) {
+			$key = $processor->get_attribute( $attribute );
+			if ( is_string( $key ) && '' !== trim( $key ) ) {
+				return strtolower( trim( $key ) );
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * The first argument that is not empty after trimming, or an empty string.
+	 *
+	 * @param string ...$values Candidates in order of preference.
+	 * @return string
+	 */
+	private function first_filled( string ...$values ): string {
+		foreach ( $values as $value ) {
+			if ( '' !== trim( $value ) ) {
+				return $value;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * An og:image:width/height value as a pixel count.
+	 *
+	 * @param string $value Meta content.
+	 * @return int 0 unless the value is a whole number.
+	 */
+	private function to_dimension( string $value ): int {
+		$value = trim( $value );
+		return preg_match( '/^\d+$/', $value ) ? (int) $value : 0;
+	}
+
+	/**
 	 * Fetch Open Graph metadata for a URL.
 	 *
 	 * @param WP_REST_Request $request The REST request.
@@ -260,45 +366,16 @@ class Better_Bookmarks_Rest {
 			'imageHeight' => 0,
 		);
 
-		// og:title → <title> fallback.
-		if ( preg_match( '/<meta[^>]+property=["\']og:title["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:title["\']/i', $body, $m ) ) {
-			$data['title'] = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		} elseif ( preg_match( '/<title[^>]*>(.*?)<\/title>/is', $body, $m ) ) {
-			$data['title'] = html_entity_decode( wp_strip_all_tags( $m[1] ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		}
+		$meta = $this->parse_metadata( $body );
 
-		// og:description → <meta name="description"> fallback.
-		if ( preg_match( '/<meta[^>]+property=["\']og:description["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:description["\']/i', $body, $m ) ) {
-			$data['description'] = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		} elseif ( preg_match( '/<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']description["\']/i', $body, $m ) ) {
-			$data['description'] = html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-		}
-
-		// og:image.
-		if ( preg_match( '/<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](.*?)["\']/i', $body, $m )
-			|| preg_match( '/<meta[^>]+content=["\'](.*?)["\'][^>]+property=["\']og:image["\']/i', $body, $m ) ) {
-			$data['image'] = $this->normalize_image_url(
-				html_entity_decode( $m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8' ),
-				$this->guard->get_effective_url()
-			);
-		}
+		$data['title']       = $meta['title'];
+		$data['description'] = $meta['description'];
+		$data['image']       = $this->normalize_image_url( $meta['image'], $this->guard->get_effective_url() );
 
 		// og:image dimensions — try meta tags first, then probe the image.
 		if ( $data['image'] ) {
-			$img_w = 0;
-			$img_h = 0;
-
-			if ( preg_match( '/<meta[^>]+property=["\']og:image:width["\'][^>]+content=["\'](\d+)["\']/i', $body, $mw )
-				|| preg_match( '/<meta[^>]+content=["\'](\d+)["\'][^>]+property=["\']og:image:width["\']/i', $body, $mw ) ) {
-				$img_w = (int) $mw[1];
-			}
-			if ( preg_match( '/<meta[^>]+property=["\']og:image:height["\'][^>]+content=["\'](\d+)["\']/i', $body, $mh )
-				|| preg_match( '/<meta[^>]+content=["\'](\d+)["\'][^>]+property=["\']og:image:height["\']/i', $body, $mh ) ) {
-				$img_h = (int) $mh[1];
-			}
+			$img_w = $meta['imageWidth'];
+			$img_h = $meta['imageHeight'];
 
 			if ( ! $img_w || ! $img_h ) {
 				// The guard applies the same checks as for the page URL to the

@@ -92,6 +92,9 @@ class RestTest extends TestCase {
 	 * @param array $responses Response bodies keyed by fetched URL.
 	 */
 	private function stub_fetch( array $responses ): void {
+		if ( ! class_exists( 'WP_HTML_Tag_Processor' ) ) {
+			$this->markTestSkipped( 'get_preview() needs the core HTML API: set WP_CORE_DIR to a WordPress install (see tests/php/bootstrap.php).' );
+		}
 		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
 		Functions\when( 'wp_http_validate_url' )->returnArg( 1 );
 		Functions\when( 'is_wp_error' )->alias(
@@ -252,5 +255,116 @@ class RestTest extends TestCase {
 		);
 
 		$this->assertSame( 'https://example.com/new/a.png', $image );
+	}
+
+	// -------------------------------------------------------------------------
+	// Head parsing (WP_HTML_Tag_Processor).
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Run get_preview() on a page with the given HTML and return the response data.
+	 *
+	 * @param string $html Page HTML.
+	 * @return array
+	 */
+	private function preview_of( string $html ): array {
+		$page = 'https://example.com/article';
+		$this->stub_fetch(
+			array(
+				$page => array(
+					'code' => 200,
+					'body' => $html,
+				),
+			)
+		);
+
+		$result = $this->rest->get_preview( new WP_REST_Request( array( 'url' => $page ) ) );
+
+		$this->assertInstanceOf( WP_REST_Response::class, $result );
+		return $result->get_data();
+	}
+
+	/** @test */
+	public function it_keeps_an_apostrophe_inside_a_double_quoted_meta_value(): void {
+		$data = $this->preview_of(
+			'<meta property="og:title" content="Don\'t Look Up">'
+			. '<meta property="og:description" content="It\'s a comet. Don\'t panic.">'
+		);
+
+		$this->assertSame( "Don't Look Up", $data['title'] );
+		$this->assertSame( "It's a comet. Don't panic.", $data['description'] );
+	}
+
+	/** @test */
+	public function it_keeps_a_double_quote_inside_a_single_quoted_meta_value(): void {
+		$data = $this->preview_of( "<meta content='The \"Best\" Film' property='og:title'>" );
+
+		$this->assertSame( 'The "Best" Film', $data['title'] );
+	}
+
+	/** @test */
+	public function it_decodes_entities_in_meta_values_and_the_title_element(): void {
+		$data = $this->preview_of(
+			'<title>Tom &amp; Jerry&#8217;s &quot;Day&quot;</title>'
+			. '<meta name="description" content="Caf&eacute; &lt;open&gt; &#x1F600;">'
+		);
+
+		$this->assertSame( "Tom & Jerry\u{2019}s \"Day\"", $data['title'] );
+		$this->assertSame( "Caf\u{00E9} <open> \u{1F600}", $data['description'] );
+	}
+
+	/** @test */
+	public function it_reads_og_tags_written_with_name_instead_of_property(): void {
+		$data = $this->preview_of(
+			'<meta name="og:title" content="Named title">'
+			. '<meta name="og:description" content="Named description">'
+		);
+
+		$this->assertSame( 'Named title', $data['title'] );
+		$this->assertSame( 'Named description', $data['description'] );
+	}
+
+	/** @test */
+	public function it_prefers_og_description_over_name_description_in_any_order(): void {
+		$data = $this->preview_of(
+			'<meta name="description" content="Plain">'
+			. '<meta content="Open Graph" property="og:description">'
+			. '<meta property="og:title" content="T">'
+		);
+
+		$this->assertSame( 'Open Graph', $data['description'] );
+	}
+
+	/** @test */
+	public function it_falls_back_to_the_title_element_when_og_title_is_missing_or_empty(): void {
+		$this->assertSame( 'Page title', $this->preview_of( '<title>Page title</title>' )['title'] );
+		$this->assertSame(
+			'Page title',
+			$this->preview_of( '<meta property="og:title" content=""><title>Page title</title>' )['title']
+		);
+	}
+
+	/** @test */
+	public function it_ignores_meta_tags_after_the_body_starts(): void {
+		$data = $this->preview_of(
+			'<html><head><meta property="og:title" content="Head"></head>'
+			. '<body><meta property="og:description" content="From the body"></body></html>'
+		);
+
+		$this->assertSame( 'Head', $data['title'] );
+		$this->assertSame( '', $data['description'] );
+	}
+
+	/** @test */
+	public function it_reads_og_image_dimensions_only_when_they_are_whole_numbers(): void {
+		$data = $this->preview_of(
+			'<meta property="og:title" content="T">'
+			. '<meta property="og:image" content="https://example.com/a.png">'
+			. '<meta property="og:image:width" content=" 1200 ">'
+			. '<meta property="og:image:height" content="630">'
+		);
+
+		$this->assertSame( 1200, $data['imageWidth'] );
+		$this->assertSame( 630, $data['imageHeight'] );
 	}
 }
