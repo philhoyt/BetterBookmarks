@@ -4,7 +4,7 @@ Tags: block, bookmark, link-card, open-graph, gutenberg
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.2
-Stable tag: 1.2.3
+Stable tag: 1.2.4
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -65,6 +65,12 @@ Yes. After a preview has loaded, open the Styles tab in the block inspector. The
 No.
 
 == Changelog ==
+
+= 1.2.4 =
+* Security: Link previews now check every address a site's name points to, IPv6 included, before fetching it and at each redirect. Before, only the first IPv4 address was checked, so a name with a private address among several could reach an internal server.
+* Security: The preview's image URL is now always an absolute http or https address. Other schemes are dropped.
+* Security: The link card block now accepts only valid values for image fit, aspect ratio and maximum width. Before, a contributor could add arbitrary CSS through those settings.
+* Tested with PHP 8.5 and 8.6.
 
 = 1.2.3 =
 * Security: Link previews now check every redirect. Before, a public link that redirected to a private or internal address was still fetched.
