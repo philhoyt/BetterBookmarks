@@ -4,7 +4,7 @@ Tags: block, bookmark, link-card, open-graph, gutenberg
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.2
-Stable tag: 1.2.4
+Stable tag: 1.2.5
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -65,6 +65,12 @@ Yes. After a preview has loaded, open the Styles tab in the block inspector. The
 No.
 
 == Changelog ==
+
+= 1.2.5 =
+* Fix: Preview titles and descriptions that contain an apostrophe or an HTML entity are no longer cut short or shown encoded.
+* Fix: Long descriptions are shortened by character, so accented letters and other non-English text are no longer broken at the cut.
+* Fix: The Fetch Preview button keeps its name and focus while a preview loads, and screen readers announce when the preview loads or fails.
+* Fix: The domain label on link cards has enough contrast to read.
 
 = 1.2.4 =
 * Security: Link previews now check every address a site's name points to, IPv6 included, before fetching it and at each redirect. Before, only the first IPv4 address was checked, so a name with a private address among several could reach an internal server.
