@@ -367,4 +367,88 @@ class RestTest extends TestCase {
 		$this->assertSame( 1200, $data['imageWidth'] );
 		$this->assertSame( 630, $data['imageHeight'] );
 	}
+
+	// -------------------------------------------------------------------------
+	// Description truncation.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * @dataProvider long_descriptions
+	 * @test
+	 */
+	public function it_truncates_a_long_description_by_characters_not_bytes( string $unit ): void {
+		$data = $this->preview_of(
+			'<meta property="og:title" content="T">'
+			. '<meta property="og:description" content="' . str_repeat( $unit, 250 ) . '">'
+		);
+
+		$this->assertTrue( mb_check_encoding( $data['description'], 'UTF-8' ), 'Truncation produced invalid UTF-8.' );
+		$this->assertSame( 198, mb_strlen( $data['description'], 'UTF-8' ) );
+		$this->assertSame( str_repeat( $unit, 197 ) . "\u{2026}", $data['description'] );
+	}
+
+	public function long_descriptions(): array {
+		return array(
+			'ASCII'          => array( 'a' ),
+			'Cyrillic (2 B)' => array( "\u{0416}" ),
+			'CJK (3 B)'      => array( "\u{65E5}" ),
+			'emoji (4 B)'    => array( "\u{1F600}" ),
+		);
+	}
+
+	/** @test */
+	public function it_keeps_a_200_character_multibyte_description_whole(): void {
+		$description = str_repeat( "\u{65E5}", 200 );
+		$data        = $this->preview_of(
+			'<meta property="og:title" content="T">'
+			. '<meta property="og:description" content="' . $description . '">'
+		);
+
+		$this->assertSame( $description, $data['description'] );
+	}
+
+	/** @test */
+	public function it_drops_trailing_space_before_the_ellipsis(): void {
+		$data = $this->preview_of(
+			'<meta property="og:title" content="T">'
+			. '<meta property="og:description" content="' . str_repeat( 'a', 196 ) . ' ' . str_repeat( 'b', 50 ) . '">'
+		);
+
+		$this->assertSame( str_repeat( 'a', 196 ) . "\u{2026}", $data['description'] );
+	}
+
+	/** @test */
+	public function it_truncates_a_multibyte_tmdb_overview_by_characters(): void {
+		if ( ! class_exists( 'Better_Bookmarks_Settings' ) ) {
+			require_once dirname( __DIR__, 2 ) . '/includes/class-better-bookmarks-settings.php';
+		}
+		Functions\when( 'get_option' )->justReturn( array( 'tmdb_api_key' => 'test-key' ) );
+		Functions\when( 'add_query_arg' )->alias(
+			static function ( $args, $url ) {
+				return $url . '?' . http_build_query( $args );
+			}
+		);
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->justReturn( 200 );
+		Functions\when( 'wp_remote_retrieve_body' )->returnArg( 1 );
+		Functions\when( 'wp_remote_get' )->alias(
+			static function ( $url ) {
+				if ( false !== strpos( $url, '/find/' ) ) {
+					return json_encode( array( 'movie_results' => array( array( 'id' => 42 ) ) ) );
+				}
+				return json_encode(
+					array(
+						'title'    => 'T',
+						'overview' => str_repeat( "\u{0416}", 250 ),
+					)
+				);
+			}
+		);
+
+		$result = $this->rest->get_preview( new WP_REST_Request( array( 'url' => 'https://www.imdb.com/title/tt0000001/' ) ) );
+		$data   = $result->get_data();
+
+		$this->assertTrue( mb_check_encoding( $data['description'], 'UTF-8' ) );
+		$this->assertSame( str_repeat( "\u{0416}", 197 ) . "\u{2026}", $data['description'] );
+	}
 }

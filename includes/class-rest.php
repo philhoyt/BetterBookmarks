@@ -178,8 +178,9 @@ class Better_Bookmarks_Rest {
 
 		$title       = 'movie' === $media_type ? ( $detail['title'] ?? '' ) : ( $detail['name'] ?? '' );
 		$description = $detail['overview'] ?? '';
-		if ( strlen( $description ) > 200 ) {
-			$description = substr( $description, 0, 197 ) . '…';
+		// mb_* counts characters, so the cut never lands inside a multibyte one.
+		if ( mb_strlen( $description, 'UTF-8' ) > 200 ) {
+			$description = rtrim( mb_substr( $description, 0, 197, 'UTF-8' ) ) . '…';
 		}
 
 		$poster_path = $detail['poster_path'] ?? '';
@@ -407,9 +408,9 @@ class Better_Bookmarks_Rest {
 			$data['imageHeight'] = $img_h;
 		}
 
-		// Truncate description to a sensible length.
-		if ( strlen( $data['description'] ) > 200 ) {
-			$data['description'] = substr( $data['description'], 0, 197 ) . '…';
+		// mb_* counts characters, so the cut never lands inside a multibyte one.
+		if ( mb_strlen( $data['description'], 'UTF-8' ) > 200 ) {
+			$data['description'] = rtrim( mb_substr( $data['description'], 0, 197, 'UTF-8' ) ) . '…';
 		}
 
 		// If we couldn't extract a title the page likely blocked the request
