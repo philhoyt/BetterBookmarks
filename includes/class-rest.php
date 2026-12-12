@@ -47,6 +47,12 @@ class Better_Bookmarks_Rest {
 	const IMAGE_PROBE_BYTES = 32768;
 
 	/**
+	 * TMDb v3 API root and poster image root.
+	 */
+	const TMDB_API_BASE   = 'https://api.themoviedb.org/3/';
+	const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p/';
+
+	/**
 	 * TMDb poster size requested; w500 posters are always 500×750 (2:3).
 	 */
 	const TMDB_POSTER_SIZE   = 'w500';
@@ -173,74 +179,86 @@ class Better_Bookmarks_Rest {
 		}
 
 		// Step 1: resolve IMDb ID → TMDb ID + media type.
-		$find_response = wp_remote_get(
-			add_query_arg(
-				array(
-					'api_key'         => $api_key,
-					'external_source' => 'imdb_id',
-				),
-				'https://api.themoviedb.org/3/find/' . rawurlencode( $imdb_id )
-			),
-			array(
-				'timeout'   => self::REQUEST_TIMEOUT,
-				'sslverify' => true,
-			)
-		);
-
-		if ( is_wp_error( $find_response ) || 200 !== wp_remote_retrieve_response_code( $find_response ) ) {
-			return null;
-		}
-
-		$find_data  = json_decode( wp_remote_retrieve_body( $find_response ), true );
-		$tmdb_id    = null;
-		$media_type = null;
-
-		if ( ! empty( $find_data['movie_results'] ) ) {
-			$tmdb_id    = $find_data['movie_results'][0]['id'];
-			$media_type = 'movie';
-		} elseif ( ! empty( $find_data['tv_results'] ) ) {
-			$tmdb_id    = $find_data['tv_results'][0]['id'];
-			$media_type = 'tv';
-		}
-
-		if ( ! $tmdb_id ) {
+		$found = $this->tmdb_request( 'find/' . rawurlencode( $imdb_id ), $api_key, array( 'external_source' => 'imdb_id' ) );
+		$match = null === $found ? null : $this->tmdb_match( $found );
+		if ( ! $match ) {
 			return null;
 		}
 
 		// Step 2: fetch full details.
-		$detail_response = wp_remote_get(
-			add_query_arg(
-				array( 'api_key' => $api_key ),
-				'https://api.themoviedb.org/3/' . $media_type . '/' . rawurlencode( (string) $tmdb_id )
-			),
+		$detail = $this->tmdb_request( $match['media_type'] . '/' . rawurlencode( (string) $match['id'] ), $api_key );
+		return null === $detail ? null : $this->map_tmdb_detail( $detail, $match['media_type'], $url );
+	}
+
+	/**
+	 * GET a TMDb v3 API path and decode the JSON body.
+	 *
+	 * @param string $path    Path under the v3 API root, already URL-encoded.
+	 * @param string $api_key TMDb API key.
+	 * @param array  $args    Extra query arguments.
+	 * @return array|null Decoded body (empty when it is not a JSON object), or null on a transport error or non-200 status.
+	 */
+	private function tmdb_request( string $path, string $api_key, array $args = array() ): ?array {
+		$response = wp_remote_get(
+			add_query_arg( array_merge( array( 'api_key' => $api_key ), $args ), self::TMDB_API_BASE . $path ),
 			array(
 				'timeout'   => self::REQUEST_TIMEOUT,
 				'sslverify' => true,
 			)
 		);
 
-		if ( is_wp_error( $detail_response ) || 200 !== wp_remote_retrieve_response_code( $detail_response ) ) {
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
 			return null;
 		}
 
-		$detail = json_decode( wp_remote_retrieve_body( $detail_response ), true );
+		$decoded = json_decode( wp_remote_retrieve_body( $response ), true );
+		return is_array( $decoded ) ? $decoded : array();
+	}
 
+	/**
+	 * The first movie result of a TMDb find response, else the first TV result.
+	 *
+	 * @param array $find_data Decoded /find response.
+	 * @return array|null `id` and `media_type` ('movie' or 'tv'), or null when nothing matched.
+	 */
+	private function tmdb_match( array $find_data ): ?array {
+		foreach ( array(
+			'movie_results' => 'movie',
+			'tv_results'    => 'tv',
+		) as $results_key => $media_type ) {
+			if ( empty( $find_data[ $results_key ] ) ) {
+				continue;
+			}
+			$tmdb_id = $find_data[ $results_key ][0]['id'] ?? null;
+			return $tmdb_id ? array(
+				'id'         => $tmdb_id,
+				'media_type' => $media_type,
+			) : null;
+		}
+		return null;
+	}
+
+	/**
+	 * Turn a TMDb movie or TV detail response into preview response data.
+	 *
+	 * @param array  $detail     Decoded detail response.
+	 * @param string $media_type 'movie' or 'tv'; TV shows carry their title in `name`.
+	 * @param string $url        Original IMDb URL.
+	 * @return array
+	 */
+	private function map_tmdb_detail( array $detail, string $media_type, string $url ): array {
 		$title       = 'movie' === $media_type ? ( $detail['title'] ?? '' ) : ( $detail['name'] ?? '' );
-		$description = $this->truncate_description( $detail['overview'] ?? '' );
-
-		$poster_path  = $detail['poster_path'] ?? '';
-		$image        = $poster_path ? 'https://image.tmdb.org/t/p/' . self::TMDB_POSTER_SIZE . $poster_path : '';
-		$image_width  = $image ? self::TMDB_POSTER_WIDTH : 0;
-		$image_height = $image ? self::TMDB_POSTER_HEIGHT : 0;
+		$poster_path = $detail['poster_path'] ?? '';
+		$image       = $poster_path ? self::TMDB_IMAGE_BASE . self::TMDB_POSTER_SIZE . $poster_path : '';
 
 		return array(
 			'url'         => $url,
 			'title'       => $title,
-			'description' => $description,
+			'description' => $this->truncate_description( $detail['overview'] ?? '' ),
 			'image'       => $image,
 			'domain'      => 'imdb.com',
-			'imageWidth'  => $image_width,
-			'imageHeight' => $image_height,
+			'imageWidth'  => $image ? self::TMDB_POSTER_WIDTH : 0,
+			'imageHeight' => $image ? self::TMDB_POSTER_HEIGHT : 0,
 		);
 	}
 

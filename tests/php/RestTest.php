@@ -505,4 +505,147 @@ class RestTest extends TestCase {
 		$this->assertSame( 0, $data['imageHeight'] );
 		$this->assertSame( 'example.com', $data['domain'] );
 	}
+
+	// -------------------------------------------------------------------------
+	// fetch_from_tmdb() outcomes pinned before the QUA-02 split.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Stub the TMDb API: $responses maps a URL substring to [ code, body ].
+	 *
+	 * @param array  $responses Responses keyed by a substring of the request URL.
+	 * @param string $api_key   Configured key ('' for none).
+	 * @return ArrayObject Requested URLs, in order.
+	 */
+	private function stub_tmdb( array $responses, string $api_key = 'test-key' ): ArrayObject {
+		if ( ! class_exists( 'Better_Bookmarks_Settings' ) ) {
+			require_once dirname( __DIR__, 2 ) . '/includes/class-better-bookmarks-settings.php';
+		}
+		$requested = new ArrayObject();
+		Functions\when( 'get_option' )->justReturn( array( 'tmdb_api_key' => $api_key ) );
+		Functions\when( 'add_query_arg' )->alias(
+			static function ( $args, $url ) {
+				return $url . '?' . http_build_query( $args );
+			}
+		);
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
+			static function ( $response ) {
+				return $response['code'];
+			}
+		);
+		Functions\when( 'wp_remote_retrieve_body' )->alias(
+			static function ( $response ) {
+				return $response['body'];
+			}
+		);
+		Functions\when( 'wp_remote_get' )->alias(
+			static function ( $url ) use ( $responses, $requested ) {
+				$requested[] = $url;
+				foreach ( $responses as $needle => $response ) {
+					if ( false !== strpos( $url, $needle ) ) {
+						return array(
+							'code' => $response[0],
+							'body' => $response[1],
+						);
+					}
+				}
+				return array(
+					'code' => 404,
+					'body' => '',
+				);
+			}
+		);
+		return $requested;
+	}
+
+	/**
+	 * Call the private fetch_from_tmdb().
+	 *
+	 * @return array|null
+	 */
+	private function tmdb_preview() {
+		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'fetch_from_tmdb' );
+		$method->setAccessible( true );
+		return $method->invoke( $this->rest, 'tt0000001', 'https://www.imdb.com/title/tt0000001/' );
+	}
+
+	/** @test */
+	public function it_maps_a_tmdb_movie_with_a_poster(): void {
+		$requested = $this->stub_tmdb(
+			array(
+				'/find/tt0000001' => array( 200, json_encode( array( 'movie_results' => array( array( 'id' => 42 ) ) ) ) ),
+				'/movie/42'       => array( 200, json_encode( array( 'title' => 'Film', 'overview' => 'Plot', 'poster_path' => '/p.jpg' ) ) ),
+			)
+		);
+
+		$this->assertSame(
+			array(
+				'url'         => 'https://www.imdb.com/title/tt0000001/',
+				'title'       => 'Film',
+				'description' => 'Plot',
+				'image'       => 'https://image.tmdb.org/t/p/w500/p.jpg',
+				'domain'      => 'imdb.com',
+				'imageWidth'  => 500,
+				'imageHeight' => 750,
+			),
+			$this->tmdb_preview()
+		);
+		$this->assertSame(
+			array(
+				'https://api.themoviedb.org/3/find/tt0000001?api_key=test-key&external_source=imdb_id',
+				'https://api.themoviedb.org/3/movie/42?api_key=test-key',
+			),
+			$requested->getArrayCopy()
+		);
+	}
+
+	/** @test */
+	public function it_maps_a_tmdb_tv_show_by_name_without_a_poster(): void {
+		$this->stub_tmdb(
+			array(
+				'/find/' => array( 200, json_encode( array( 'tv_results' => array( array( 'id' => 7 ) ) ) ) ),
+				'/tv/7'  => array( 200, json_encode( array( 'name' => 'Show', 'title' => 'Ignored' ) ) ),
+			)
+		);
+
+		$data = $this->tmdb_preview();
+
+		$this->assertSame( 'Show', $data['title'] );
+		$this->assertSame( '', $data['image'] );
+		$this->assertSame( 0, $data['imageWidth'] );
+		$this->assertSame( 0, $data['imageHeight'] );
+	}
+
+	/** @test */
+	public function it_skips_tmdb_without_an_api_key(): void {
+		$requested = $this->stub_tmdb( array(), '' );
+
+		$this->assertNull( $this->tmdb_preview() );
+		$this->assertCount( 0, $requested );
+	}
+
+	/** @test */
+	public function it_returns_null_when_tmdb_finds_nothing(): void {
+		$requested = $this->stub_tmdb(
+			array( '/find/' => array( 200, json_encode( array( 'movie_results' => array(), 'tv_results' => array() ) ) ) )
+		);
+
+		$this->assertNull( $this->tmdb_preview() );
+		$this->assertCount( 1, $requested );
+	}
+
+	/** @test */
+	public function it_returns_null_when_a_tmdb_request_fails(): void {
+		$this->stub_tmdb( array( '/find/' => array( 500, '' ) ) );
+		$this->assertNull( $this->tmdb_preview() );
+
+		$this->stub_tmdb(
+			array(
+				'/find/'    => array( 200, json_encode( array( 'movie_results' => array( array( 'id' => 42 ) ) ) ) ),
+				'/movie/42' => array( 401, '' ),
+			)
+		);
+		$this->assertNull( $this->tmdb_preview() );
+	}
 }
