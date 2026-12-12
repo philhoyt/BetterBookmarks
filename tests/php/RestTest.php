@@ -451,4 +451,58 @@ class RestTest extends TestCase {
 		$this->assertTrue( mb_check_encoding( $data['description'], 'UTF-8' ) );
 		$this->assertSame( str_repeat( "\u{0416}", 197 ) . "\u{2026}", $data['description'] );
 	}
+
+	// -------------------------------------------------------------------------
+	// get_preview() outcomes pinned before the QUA-01 split.
+	// -------------------------------------------------------------------------
+
+	/** @test */
+	public function it_returns_no_metadata_when_the_page_has_no_title(): void {
+		$page = 'https://example.com/challenge';
+		$this->stub_fetch( array( $page => array( 'code' => 200, 'body' => '<p>Checking your browser</p>' ) ) );
+
+		$result = $this->rest->get_preview( new WP_REST_Request( array( 'url' => $page ) ) );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'no_metadata', $result->get_error_code() );
+	}
+
+	/** @test */
+	public function it_returns_http_error_for_a_non_2xx_page(): void {
+		$page = 'https://example.com/gone';
+		$this->stub_fetch( array( $page => array( 'code' => 404, 'body' => '<title>Not found</title>' ) ) );
+
+		$result = $this->rest->get_preview( new WP_REST_Request( array( 'url' => $page ) ) );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'http_error', $result->get_error_code() );
+	}
+
+	/** @test */
+	public function it_keeps_the_meta_dimensions_when_the_image_probe_fails(): void {
+		// No response is stubbed for the image URL, so the probe gets a WP_Error.
+		$data = $this->preview_of(
+			'<meta property="og:title" content="T">'
+			. '<meta property="og:image" content="https://example.com/missing.png">'
+			. '<meta property="og:image:width" content="800">'
+		);
+
+		$this->assertSame( 'https://example.com/missing.png', $data['image'] );
+		$this->assertSame( 800, $data['imageWidth'] );
+		$this->assertSame( 0, $data['imageHeight'] );
+	}
+
+	/** @test */
+	public function it_reports_zero_dimensions_without_an_image(): void {
+		$data = $this->preview_of(
+			'<meta property="og:title" content="T">'
+			. '<meta property="og:image:width" content="800">'
+			. '<meta property="og:image:height" content="600">'
+		);
+
+		$this->assertSame( '', $data['image'] );
+		$this->assertSame( 0, $data['imageWidth'] );
+		$this->assertSame( 0, $data['imageHeight'] );
+		$this->assertSame( 'example.com', $data['domain'] );
+	}
 }

@@ -360,17 +360,53 @@ class Better_Bookmarks_Rest {
 		$url = $request->get_param( 'url' );
 
 		// For IMDb URLs, use the TMDb API when a key is configured.
-		$imdb_id = $this->get_imdb_id( $url );
-		if ( $imdb_id ) {
-			$tmdb_data = $this->fetch_from_tmdb( $imdb_id, $url );
-			if ( $tmdb_data ) {
-				return new WP_REST_Response( $tmdb_data, 200 );
-			}
+		$tmdb_data = $this->get_tmdb_preview( $url );
+		if ( $tmdb_data ) {
+			return new WP_REST_Response( $tmdb_data, 200 );
 		}
 
-		// The guard resolves every A/AAAA record of each hop, refuses private
-		// and reserved addresses, and follows redirects itself so every hop is
-		// checked the same way.
+		$body = $this->fetch_page( $url );
+		if ( is_wp_error( $body ) ) {
+			return $body;
+		}
+
+		$meta = $this->parse_metadata( $body );
+
+		// If we couldn't extract a title the page likely blocked the request
+		// (e.g. a bot-challenge page that returned HTTP 200).
+		if ( '' === $meta['title'] ) {
+			return new WP_Error(
+				'no_metadata',
+				__( 'Could not retrieve metadata. The site may be blocking automated requests.', 'better-bookmarks' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return new WP_REST_Response( $this->build_page_preview( $url, $meta ), 200 );
+	}
+
+	/**
+	 * The TMDb preview for an IMDb title URL.
+	 *
+	 * @param string $url Requested URL.
+	 * @return array|null Response data, or null for non-IMDb URLs and failed lookups.
+	 */
+	private function get_tmdb_preview( string $url ): ?array {
+		$imdb_id = $this->get_imdb_id( $url );
+		return $imdb_id ? $this->fetch_from_tmdb( $imdb_id, $url ) : null;
+	}
+
+	/**
+	 * Fetch a page's HTML through the SSRF guard.
+	 *
+	 * The guard resolves every A/AAAA record of each hop, refuses private
+	 * and reserved addresses, and follows redirects itself so every hop is
+	 * checked the same way.
+	 *
+	 * @param string $url Page URL.
+	 * @return string|WP_Error The body of a 2xx response, or a 400 error.
+	 */
+	private function fetch_page( string $url ) {
 		$response = $this->guard->safe_get(
 			$url,
 			array(
@@ -399,69 +435,79 @@ class Better_Bookmarks_Rest {
 			);
 		}
 
-		$body = wp_remote_retrieve_body( $response );
-		$host = wp_parse_url( $url, PHP_URL_HOST );
-		$data = array(
+		return wp_remote_retrieve_body( $response );
+	}
+
+	/**
+	 * Assemble the REST response data for a scraped page.
+	 *
+	 * @param string $url  Requested URL.
+	 * @param array  $meta Output of parse_metadata().
+	 * @return array
+	 */
+	private function build_page_preview( string $url, array $meta ): array {
+		$host  = wp_parse_url( $url, PHP_URL_HOST );
+		$image = $this->normalize_image_url( $meta['image'], $this->guard->get_effective_url() );
+		$size  = $image ? $this->image_size( $image, $meta['imageWidth'], $meta['imageHeight'] ) : array( 0, 0 );
+
+		return array(
 			'url'         => $url,
-			'title'       => '',
-			'description' => '',
-			'image'       => '',
+			'title'       => $meta['title'],
+			'description' => $this->truncate_description( $meta['description'] ),
+			'image'       => $image,
 			'domain'      => $host ? preg_replace( '/^www\./', '', $host ) : '',
-			'imageWidth'  => 0,
-			'imageHeight' => 0,
+			'imageWidth'  => $size[0],
+			'imageHeight' => $size[1],
 		);
+	}
 
-		$meta = $this->parse_metadata( $body );
+	/**
+	 * An image's size: the og:image:width/height values when both are set, else a probe.
+	 *
+	 * @param string $image  Absolute image URL.
+	 * @param int    $width  og:image:width, 0 when absent.
+	 * @param int    $height og:image:height, 0 when absent.
+	 * @return int[] Width and height; the meta values when the probe fails.
+	 */
+	private function image_size( string $image, int $width, int $height ): array {
+		if ( $width && $height ) {
+			return array( $width, $height );
+		}
+		$probed = $this->probe_image_size( $image );
+		return $probed ? $probed : array( $width, $height );
+	}
 
-		$data['title']       = $meta['title'];
-		$data['description'] = $this->truncate_description( $meta['description'] );
-		$data['image']       = $this->normalize_image_url( $meta['image'], $this->guard->get_effective_url() );
-
-		// og:image dimensions — try meta tags first, then probe the image.
-		if ( $data['image'] ) {
-			$img_w = $meta['imageWidth'];
-			$img_h = $meta['imageHeight'];
-
-			if ( ! $img_w || ! $img_h ) {
-				// The guard applies the same checks as for the page URL to the
-				// image and each of its redirect hops — prevents chained SSRF via
-				// a malicious og:image value.
-				$img_response = $this->guard->safe_get(
-					$data['image'],
-					array(
-						'timeout'             => self::IMAGE_PROBE_TIMEOUT,
-						'limit_response_size' => self::IMAGE_PROBE_BYTES,
-						'headers'             => array( 'Range' => 'bytes=0-' . ( self::IMAGE_PROBE_BYTES - 1 ) ),
-						'sslverify'           => true,
-					)
-				);
-				if ( ! is_wp_error( $img_response ) ) {
-					$img_code = wp_remote_retrieve_response_code( $img_response );
-					// Accept 200 (Range ignored) or 206 (partial content).
-					if ( 200 === $img_code || 206 === $img_code ) {
-						$size = getimagesizefromstring( wp_remote_retrieve_body( $img_response ) );
-						if ( $size ) {
-							$img_w = $size[0];
-							$img_h = $size[1];
-						}
-					}
-				}
-			}
-
-			$data['imageWidth']  = $img_w;
-			$data['imageHeight'] = $img_h;
+	/**
+	 * Read an image's size from its first bytes.
+	 *
+	 * The guard applies the same checks as for the page URL to the image and
+	 * each of its redirect hops, which prevents chained SSRF via a malicious
+	 * og:image value.
+	 *
+	 * @param string $image Absolute image URL.
+	 * @return int[]|null Width and height, or null when the image cannot be read.
+	 */
+	private function probe_image_size( string $image ): ?array {
+		$response = $this->guard->safe_get(
+			$image,
+			array(
+				'timeout'             => self::IMAGE_PROBE_TIMEOUT,
+				'limit_response_size' => self::IMAGE_PROBE_BYTES,
+				'headers'             => array( 'Range' => 'bytes=0-' . ( self::IMAGE_PROBE_BYTES - 1 ) ),
+				'sslverify'           => true,
+			)
+		);
+		if ( is_wp_error( $response ) ) {
+			return null;
 		}
 
-		// If we couldn't extract a title the page likely blocked the request
-		// (e.g. a bot-challenge page that returned HTTP 200).
-		if ( '' === $data['title'] ) {
-			return new WP_Error(
-				'no_metadata',
-				__( 'Could not retrieve metadata. The site may be blocking automated requests.', 'better-bookmarks' ),
-				array( 'status' => 400 )
-			);
+		// Accept 200 (Range ignored) or 206 (partial content).
+		$code = wp_remote_retrieve_response_code( $response );
+		if ( 200 !== $code && 206 !== $code ) {
+			return null;
 		}
 
-		return new WP_REST_Response( $data, 200 );
+		$size = getimagesizefromstring( wp_remote_retrieve_body( $response ) );
+		return $size ? array( $size[0], $size[1] ) : null;
 	}
 }
