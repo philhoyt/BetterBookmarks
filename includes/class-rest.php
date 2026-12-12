@@ -20,6 +20,40 @@ class Better_Bookmarks_Rest {
 	const MAX_RESPONSE_SIZE = 2 * 1024 * 1024;
 
 	/**
+	 * Longest description returned, in characters, ellipsis included.
+	 */
+	const DESCRIPTION_MAX_LENGTH = 200;
+
+	/**
+	 * Characters kept before the ellipsis when a description is cut.
+	 *
+	 * Three under the maximum, so the cut text plus "…" stays within it.
+	 */
+	const DESCRIPTION_CUT_LENGTH = self::DESCRIPTION_MAX_LENGTH - 3;
+
+	/**
+	 * Timeout in seconds for the page fetch and each TMDb API call.
+	 */
+	const REQUEST_TIMEOUT = 10;
+
+	/**
+	 * Timeout in seconds for the og:image size probe.
+	 */
+	const IMAGE_PROBE_TIMEOUT = 5;
+
+	/**
+	 * Bytes read from an image to find its size; 32 KB covers every format header.
+	 */
+	const IMAGE_PROBE_BYTES = 32768;
+
+	/**
+	 * TMDb poster size requested; w500 posters are always 500×750 (2:3).
+	 */
+	const TMDB_POSTER_SIZE   = 'w500';
+	const TMDB_POSTER_WIDTH  = 500;
+	const TMDB_POSTER_HEIGHT = 750;
+
+	/**
 	 * SSRF guard used for the page fetch and the image probe.
 	 *
 	 * @var Better_Bookmarks_Url_Guard
@@ -95,6 +129,21 @@ class Better_Bookmarks_Rest {
 	}
 
 	/**
+	 * Cut a description to DESCRIPTION_MAX_LENGTH characters, ending in "…" when cut.
+	 *
+	 * Counts characters with mb_*, so the cut never lands inside a multibyte one.
+	 *
+	 * @param string $text Description text.
+	 * @return string
+	 */
+	private function truncate_description( string $text ): string {
+		if ( mb_strlen( $text, 'UTF-8' ) <= self::DESCRIPTION_MAX_LENGTH ) {
+			return $text;
+		}
+		return rtrim( mb_substr( $text, 0, self::DESCRIPTION_CUT_LENGTH, 'UTF-8' ) ) . '…';
+	}
+
+	/**
 	 * Extract an IMDb title ID from a URL, or return an empty string.
 	 *
 	 * @param string $url The URL to check.
@@ -133,7 +182,7 @@ class Better_Bookmarks_Rest {
 				'https://api.themoviedb.org/3/find/' . rawurlencode( $imdb_id )
 			),
 			array(
-				'timeout'   => 10,
+				'timeout'   => self::REQUEST_TIMEOUT,
 				'sslverify' => true,
 			)
 		);
@@ -165,7 +214,7 @@ class Better_Bookmarks_Rest {
 				'https://api.themoviedb.org/3/' . $media_type . '/' . rawurlencode( (string) $tmdb_id )
 			),
 			array(
-				'timeout'   => 10,
+				'timeout'   => self::REQUEST_TIMEOUT,
 				'sslverify' => true,
 			)
 		);
@@ -177,17 +226,12 @@ class Better_Bookmarks_Rest {
 		$detail = json_decode( wp_remote_retrieve_body( $detail_response ), true );
 
 		$title       = 'movie' === $media_type ? ( $detail['title'] ?? '' ) : ( $detail['name'] ?? '' );
-		$description = $detail['overview'] ?? '';
-		// mb_* counts characters, so the cut never lands inside a multibyte one.
-		if ( mb_strlen( $description, 'UTF-8' ) > 200 ) {
-			$description = rtrim( mb_substr( $description, 0, 197, 'UTF-8' ) ) . '…';
-		}
+		$description = $this->truncate_description( $detail['overview'] ?? '' );
 
-		$poster_path = $detail['poster_path'] ?? '';
-		$image       = $poster_path ? 'https://image.tmdb.org/t/p/w500' . $poster_path : '';
-		// TMDb w500 posters are always 500×750 (2:3 ratio).
-		$image_width  = $image ? 500 : 0;
-		$image_height = $image ? 750 : 0;
+		$poster_path  = $detail['poster_path'] ?? '';
+		$image        = $poster_path ? 'https://image.tmdb.org/t/p/' . self::TMDB_POSTER_SIZE . $poster_path : '';
+		$image_width  = $image ? self::TMDB_POSTER_WIDTH : 0;
+		$image_height = $image ? self::TMDB_POSTER_HEIGHT : 0;
 
 		return array(
 			'url'         => $url,
@@ -330,7 +374,7 @@ class Better_Bookmarks_Rest {
 		$response = $this->guard->safe_get(
 			$url,
 			array(
-				'timeout'             => 10,
+				'timeout'             => self::REQUEST_TIMEOUT,
 				'limit_response_size' => self::MAX_RESPONSE_SIZE,
 				'user-agent'          => 'Mozilla/5.0 (compatible; BetterBookmarks/' . BETTER_BOOKMARKS_VERSION . '; +https://wordpress.org)',
 				'sslverify'           => true,
@@ -370,7 +414,7 @@ class Better_Bookmarks_Rest {
 		$meta = $this->parse_metadata( $body );
 
 		$data['title']       = $meta['title'];
-		$data['description'] = $meta['description'];
+		$data['description'] = $this->truncate_description( $meta['description'] );
 		$data['image']       = $this->normalize_image_url( $meta['image'], $this->guard->get_effective_url() );
 
 		// og:image dimensions — try meta tags first, then probe the image.
@@ -385,9 +429,9 @@ class Better_Bookmarks_Rest {
 				$img_response = $this->guard->safe_get(
 					$data['image'],
 					array(
-						'timeout'             => 5,
-						'limit_response_size' => 32768, // 32 KB covers all format headers.
-						'headers'             => array( 'Range' => 'bytes=0-32767' ),
+						'timeout'             => self::IMAGE_PROBE_TIMEOUT,
+						'limit_response_size' => self::IMAGE_PROBE_BYTES,
+						'headers'             => array( 'Range' => 'bytes=0-' . ( self::IMAGE_PROBE_BYTES - 1 ) ),
 						'sslverify'           => true,
 					)
 				);
@@ -406,11 +450,6 @@ class Better_Bookmarks_Rest {
 
 			$data['imageWidth']  = $img_w;
 			$data['imageHeight'] = $img_h;
-		}
-
-		// mb_* counts characters, so the cut never lands inside a multibyte one.
-		if ( mb_strlen( $data['description'], 'UTF-8' ) > 200 ) {
-			$data['description'] = rtrim( mb_substr( $data['description'], 0, 197, 'UTF-8' ) ) . '…';
 		}
 
 		// If we couldn't extract a title the page likely blocked the request
