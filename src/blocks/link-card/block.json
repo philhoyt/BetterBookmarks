@@ -17,7 +17,7 @@
         "imageWidth":       { "type": "integer", "default": 0 },
         "imageHeight":      { "type": "integer", "default": 0 },
         "imageAspectRatio": { "type": "string",  "default": "" },
-        "imageObjectFit":   { "type": "string",  "default": "cover" },
+        "imageObjectFit":   { "type": "string",  "default": "cover", "enum": [ "contain", "cover" ] },
         "cardMaxWidth":     { "type": "string",  "default": "320px" }
     },
     "supports": {

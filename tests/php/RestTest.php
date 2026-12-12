@@ -3,7 +3,8 @@
  * Unit tests for Better_Bookmarks_Rest.
  *
  * Covers pure-logic methods that don't require a live WordPress install.
- * WP functions used by is_safe_url() are mocked via Brain\Monkey.
+ * WP functions are mocked via Brain\Monkey; the URL guard's own checks are
+ * covered in UrlGuardTest.
  *
  * @package BetterBookmarks
  */
@@ -30,10 +31,18 @@ class RestTest extends TestCase {
 
 		// Load the class under test after Brain\Monkey is active.
 		if ( ! class_exists( 'Better_Bookmarks_Rest' ) ) {
+			require_once dirname( __DIR__, 2 ) . '/includes/class-url-guard.php';
 			require_once dirname( __DIR__, 2 ) . '/includes/class-rest.php';
 		}
 
-		$this->rest = new Better_Bookmarks_Rest();
+		// Stub resolver: tests never query DNS.
+		$this->rest = new Better_Bookmarks_Rest(
+			new Better_Bookmarks_Url_Guard(
+				static function ( $host ) {
+					return 'example.com' === $host ? array( '93.184.216.34' ) : array();
+				}
+			)
+		);
 	}
 
 	protected function tearDown(): void {
@@ -74,54 +83,6 @@ class RestTest extends TestCase {
 	}
 
 	// -------------------------------------------------------------------------
-	// is_safe_url() — mocked WP functions via Brain\Monkey.
-	// -------------------------------------------------------------------------
-
-	private function stub_safe_url( string $url, string $ip ): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'wp_http_validate_url' )->justReturn( $url );
-	}
-
-	/** @test */
-	public function it_rejects_non_http_schemes(): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'wp_http_validate_url' )->justReturn( false );
-
-		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'is_safe_url' );
-		$method->setAccessible( true );
-
-		$this->assertFalse( $method->invoke( $this->rest, 'ftp://example.com/file.jpg' ) );
-		$this->assertFalse( $method->invoke( $this->rest, 'javascript:alert(1)' ) );
-		$this->assertFalse( $method->invoke( $this->rest, 'file:///etc/passwd' ) );
-	}
-
-	/** @test */
-	public function it_rejects_urls_that_fail_wp_http_validate_url(): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		Functions\when( 'wp_http_validate_url' )->justReturn( false );
-
-		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'is_safe_url' );
-		$method->setAccessible( true );
-
-		$this->assertFalse( $method->invoke( $this->rest, 'http://192.168.1.1/image.jpg' ) );
-	}
-
-	/** @test */
-	public function it_rejects_private_ip_ranges(): void {
-		Functions\when( 'wp_parse_url' )->alias( 'parse_url' );
-		// wp_http_validate_url passes — we want to test the IP filter step.
-		Functions\when( 'wp_http_validate_url' )->returnArg( 1 );
-
-		$method = new ReflectionMethod( Better_Bookmarks_Rest::class, 'is_safe_url' );
-		$method->setAccessible( true );
-
-		// gethostbyname returns the host unchanged for IP literals.
-		// 10.x.x.x is a private range — filter_var should reject it.
-		$this->assertFalse( $method->invoke( $this->rest, 'http://10.0.0.1/img.jpg' ) );
-		$this->assertFalse( $method->invoke( $this->rest, 'http://169.254.169.254/latest/meta-data/' ) );
-	}
-
-	// -------------------------------------------------------------------------
 	// get_preview() — every user-supplied URL goes through wp_safe_remote_get().
 	// -------------------------------------------------------------------------
 
@@ -143,6 +104,18 @@ class RestTest extends TestCase {
 		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
 			static function ( $response ) {
 				return $response['code'];
+			}
+		);
+		Functions\when( 'wp_remote_retrieve_header' )->alias(
+			static function ( $response, $header ) {
+				return $response['headers'][ $header ] ?? '';
+			}
+		);
+		// Like core: an empty string when the scheme is not in $protocols.
+		Functions\when( 'esc_url_raw' )->alias(
+			static function ( $url, $protocols = null ) {
+				$scheme = strtolower( (string) parse_url( $url, PHP_URL_SCHEME ) );
+				return null === $protocols || in_array( $scheme, $protocols, true ) ? $url : '';
 			}
 		);
 		Functions\when( 'wp_remote_retrieve_body' )->alias(
@@ -205,5 +178,79 @@ class RestTest extends TestCase {
 
 		$this->assertSame( 3, $result->get_data()['imageWidth'] );
 		$this->assertSame( 2, $result->get_data()['imageHeight'] );
+	}
+
+	// -------------------------------------------------------------------------
+	// og:image normalisation.
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Run get_preview() on a page whose og:image is $og_image and return the image field.
+	 *
+	 * @param string $og_image Raw content attribute value.
+	 * @param array  $pages    Extra responses keyed by URL.
+	 * @param string $page     Requested page URL.
+	 * @param string $final    URL that serves the HTML (after redirects); defaults to $page.
+	 */
+	private function preview_image( string $og_image, array $pages = array(), string $page = 'https://example.com/blog/post/', string $final = '' ): string {
+		$html = '<meta property="og:title" content="Hello">'
+			. '<meta property="og:image" content="' . $og_image . '">'
+			. '<meta property="og:image:width" content="10">'
+			. '<meta property="og:image:height" content="10">';
+		$this->stub_fetch(
+			$pages + array(
+				( $final ? $final : $page ) => array(
+					'code' => 200,
+					'body' => $html,
+				),
+			)
+		);
+
+		$result = $this->rest->get_preview( new WP_REST_Request( array( 'url' => $page ) ) );
+
+		$this->assertInstanceOf( WP_REST_Response::class, $result );
+		return $result->get_data()['image'];
+	}
+
+	/**
+	 * @dataProvider og_image_values
+	 * @test
+	 */
+	public function it_normalizes_the_og_image_url( string $og_image, string $expected ): void {
+		$this->assertSame( $expected, $this->preview_image( $og_image ) );
+	}
+
+	public function og_image_values(): array {
+		return array(
+			'absolute https'         => array( 'https://cdn.example.com/a.png', 'https://cdn.example.com/a.png' ),
+			'path-relative'          => array( 'img/a.png', 'https://example.com/blog/post/img/a.png' ),
+			'parent-relative'        => array( '../a.png', 'https://example.com/blog/a.png' ),
+			'root-relative'          => array( '/a.png', 'https://example.com/a.png' ),
+			'protocol-relative'      => array( '//cdn.example.com/a.png', 'https://cdn.example.com/a.png' ),
+			'entity-encoded query'   => array( 'https://example.com/a.png?w=1&amp;h=2', 'https://example.com/a.png?w=1&h=2' ),
+			'javascript scheme'      => array( 'javascript:alert(1)', '' ),
+			'mixed-case javascript'  => array( ' JaVaScRiPt:alert(1)', '' ),
+			'data URI'               => array( 'data:image/svg+xml;base64,PHN2Zz4=', '' ),
+			'ftp scheme'             => array( 'ftp://example.com/a.png', '' ),
+			'empty'                  => array( '', '' ),
+		);
+	}
+
+	/** @test */
+	public function it_resolves_a_relative_og_image_against_the_redirected_page_url(): void {
+		$image = $this->preview_image(
+			'a.png',
+			array(
+				'https://example.com/old' => array(
+					'code'    => 301,
+					'body'    => '',
+					'headers' => array( 'location' => 'https://example.com/new/page' ),
+				),
+			),
+			'https://example.com/old',
+			'https://example.com/new/page'
+		);
+
+		$this->assertSame( 'https://example.com/new/a.png', $image );
 	}
 }
