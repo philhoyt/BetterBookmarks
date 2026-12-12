@@ -17,7 +17,7 @@ jobs:
         # The plugin header says Requires PHP 7.2, but phpunit ^9.6 needs
         # 7.3 and the composer platform is pinned to 7.3.0 so the lock
         # installs here. The matrix therefore starts at 7.3.
-        php: [ '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4' ]
+        php: [ '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6' ]
 
     steps:
       - name: Checkout
