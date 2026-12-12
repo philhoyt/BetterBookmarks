@@ -39,10 +39,23 @@ jobs:
       - name: Lint (phpcs)
         run: composer run lint
 
-      # The suite uses Brain\Monkey stubs with its own bootstrap and does
-      # not need a WordPress install, so it runs here on every PHP.
+      # The suite uses Brain\Monkey stubs, but the preview parser uses
+      # core's HTML API, which tests/php/bootstrap.php loads from
+      # WP_CORE_DIR. WordPress 7.x needs PHP 7.4, so PHP 7.3 gets 6.9, the
+      # last release that runs there.
+      - name: Download WordPress for the HTML API
+        run: |
+          if [ "${{ matrix.php }}" = "7.3" ]; then
+            wp_url=https://wordpress.org/wordpress-6.9.tar.gz
+          else
+            wp_url=https://wordpress.org/latest.tar.gz
+          fi
+          curl -sSfL "$wp_url" | tar -xz -C "$RUNNER_TEMP"
+          echo "WP_CORE_DIR=$RUNNER_TEMP/wordpress" >> "$GITHUB_ENV"
+
+      # --fail-on-skipped: a skipped test here means the HTML API did not load.
       - name: PHPUnit
-        run: composer test
+        run: composer test -- --fail-on-skipped
 
   js:
     name: JavaScript
